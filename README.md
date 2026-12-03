@@ -8,7 +8,7 @@ No Xcode project, no dependencies to resolve — `./build.sh` produces the app.
 
 ## Install
 
-Download `Markdown Viewer.dmg` from [Releases](https://github.com/baobab-tech/md-viewer/releases),
+Download the `.dmg` from the [latest release](https://github.com/baobab-tech/md-viewer/releases/latest),
 open it, drag the app onto Applications.
 
 The build is ad-hoc signed, not notarized, so the first launch needs a right-click on

@@ -9,6 +9,13 @@ struct MarkdownViewerApp: App {
             ContentView(document: file.$document, fileURL: file.fileURL)
                 .navigationTitle(file.fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled")
         }
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates\u{2026}") {
+                    UpdateChecker.shared.check(force: true)
+                }
+            }
+        }
     }
 }
 
@@ -420,6 +427,7 @@ struct ContentView: View {
     @State private var editorIndex: Int = -1
     @State private var findFocusRequest: Int = 0
     @AppStorage("appTheme") private var theme: AppTheme = .system
+    @ObservedObject private var updates = UpdateChecker.shared
 
     init(document: Binding<MarkdownDocument>, fileURL: URL?) {
         self._document = document
@@ -559,6 +567,10 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 360)
         } detail: {
             VStack(spacing: 0) {
+                if let release = updates.available {
+                    UpdateBanner(release: release) { updates.skip(release) }
+                    Divider()
+                }
                 if findVisible {
                     FindBar(
                         query: $findQuery,
@@ -591,6 +603,7 @@ struct ContentView: View {
         .onAppear {
             lastSeenOnDisk = FileStamp(url: fileURL)
             DocumentBridge.markClean(fileURL)
+            updates.checkIfDue()
         }
         .onReceive(diskPoll) { _ in reloadIfChangedOnDisk() }
         .onReceive(NotificationCenter.default.publisher(
@@ -1164,5 +1177,166 @@ struct MarkdownWebView: NSViewRepresentable {
     /// The browser still parses "<\/" correctly inside a JS string literal.
     private func escapeForInlineScript(_ s: String) -> String {
         s.replacingOccurrences(of: "</", with: "<\\/")
+    }
+}
+
+// MARK: - Update check
+
+/// Asks GitHub whether a newer release is tagged, at most once a day.
+///
+/// One unauthenticated `GET` of the repository's `releases/latest` endpoint. No
+/// identifier, no file name and no document contents leave the app; the request
+/// carries only the app name and its version in `User-Agent`. All that is stored
+/// is the date of the last successful check and the one version the banner was
+/// dismissed for.
+final class UpdateChecker: ObservableObject {
+    static let shared = UpdateChecker()
+
+    struct Release: Equatable {
+        let version: String
+        let url: URL
+    }
+
+    @Published private(set) var available: Release? = nil
+
+    private static let endpoint = URL(
+        string: "https://api.github.com/repos/baobab-tech/md-viewer/releases/latest")!
+    private static let interval: TimeInterval = 60 * 60 * 24
+    private static let lastCheckKey = "lastUpdateCheck"
+    private static let skippedKey = "skippedUpdateVersion"
+
+    private let defaults = UserDefaults.standard
+    private var inFlight = false
+
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    /// Launch path. Silent, and a no-op if a check succeeded within the last day.
+    func checkIfDue() {
+        let last = defaults.double(forKey: Self.lastCheckKey)
+        guard Date().timeIntervalSince1970 - last >= Self.interval else { return }
+        check(force: false)
+    }
+
+    /// `force` is the menu item: it ignores both the once-a-day limit and a
+    /// version the banner was dismissed for, and reports the outcome.
+    func check(force: Bool) {
+        guard !inFlight else { return }
+        inFlight = true
+
+        var request = URLRequest(url: Self.endpoint)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("MarkdownViewer/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let latest: Release? = (error == nil && (200..<300).contains(code))
+                ? data.flatMap(Self.parse)
+                : nil
+            DispatchQueue.main.async {
+                self.inFlight = false
+                self.finish(latest: latest, force: force)
+            }
+        }.resume()
+    }
+
+    /// Stops the banner reappearing for this version. The next one still shows.
+    func skip(_ release: Release) {
+        defaults.set(release.version, forKey: Self.skippedKey)
+        available = nil
+    }
+
+    private func finish(latest: Release?, force: Bool) {
+        guard let latest else {
+            if force { Self.report("Couldn't reach GitHub", "Try again in a moment.") }
+            return
+        }
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey)
+
+        guard Self.version(latest.version, isNewerThan: Self.currentVersion) else {
+            available = nil
+            if force {
+                Self.report(
+                    "You're up to date",
+                    "Version \(Self.currentVersion) is the latest release.")
+            }
+            return
+        }
+        if force {
+            defaults.removeObject(forKey: Self.skippedKey)
+        } else if defaults.string(forKey: Self.skippedKey) == latest.version {
+            return
+        }
+        available = latest
+    }
+
+    private struct Payload: Decodable {
+        let tag_name: String
+        let html_url: String
+        let draft: Bool?
+        let prerelease: Bool?
+    }
+
+    private static func parse(_ data: Data) -> Release? {
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              payload.draft != true, payload.prerelease != true,
+              let url = URL(string: payload.html_url) else { return nil }
+        let version = payload.tag_name.hasPrefix("v")
+            ? String(payload.tag_name.dropFirst())
+            : payload.tag_name
+        return version.isEmpty ? nil : Release(version: version, url: url)
+    }
+
+    /// Numeric component-wise compare, so 1.10.0 beats 1.9.0. A component that
+    /// isn't a number counts as 0, which keeps a stray tag from posing as newer.
+    static func version(_ lhs: String, isNewerThan rhs: String) -> Bool {
+        let left = lhs.split(separator: ".").map { Int($0) ?? 0 }
+        let right = rhs.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(left.count, right.count) {
+            let l = i < left.count ? left[i] : 0
+            let r = i < right.count ? right[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    private static func report(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+}
+
+/// One line above the content, in the same bar material as the find bar.
+struct UpdateBanner: View {
+    let release: UpdateChecker.Release
+    let onSkip: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("Version \(release.version) is available.")
+                .font(.system(size: 12))
+            Link("See what's new", destination: release.url)
+                .font(.system(size: 12))
+            Spacer(minLength: 0)
+            Button(action: onSkip) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss until the next release")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.bar)
     }
 }

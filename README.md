@@ -29,14 +29,34 @@ Requires macOS 13 or later. Universal binary (Apple silicon and Intel).
   produce grey-on-white output.
 - Copies the raw Markdown back to the clipboard.
 - Follows the system appearance, or pins itself to light or dark.
+- Finds text in either mode with ⌘F, stepping through matches with ⌘G.
+- Checks once a day whether a newer release is tagged, and shows one dismissible
+  line at the top of the window when there is. See [Update check](#update-check).
 
 | Shortcut | Action |
 | --- | --- |
+| ⌘F | Find |
+| ⌘G / ⇧⌘G | Next / previous match |
 | ⌘⇧P | Toggle edit / preview |
 | ⌘R | Reload from disk |
 | ⌘S | Save |
 | ⌘N | New document |
 | ⌘O | Open |
+
+## Update check
+
+One unauthenticated `GET` of
+`api.github.com/repos/baobab-tech/md-viewer/releases/latest`, at most once a day,
+and only when a window is open. The request carries the app name and its version in
+`User-Agent` — no identifier, no file name, no document contents. Drafts and
+pre-releases are ignored.
+
+Stored in `UserDefaults`: the date of the last successful check, and the one version
+the banner was dismissed for. Dismissing hides that version only; the next release
+shows again. **Markdown Viewer ▸ Check for Updates…** runs the check immediately
+and reports the result either way.
+
+The banner links to the release page. Nothing downloads or installs itself.
 
 ## Files another program is writing
 
